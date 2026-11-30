@@ -1,0 +1,211 @@
+name: release
+
+# Build bộ cài Windows / macOS / Linux từ mã nguồn private và tạo Release NHÁP ở repo này (kèm latest.json cho updater).
+# Chỉ chạy thủ công:
+#   gh workflow run release.yml -R khanhnv2901/bookup-release -f source_ref=v0.1.0
+# Release nháp có tag = version; người bảo trì kiểm tra rồi bấm Publish.
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: "Tag hoặc nhánh của repo nguồn khanhnv2901/bookup (vd v0.1.0 hoặc v0.1.0-beta.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.source_ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      release_id: ${{ steps.release.outputs.release_id }}
+      tag: ${{ steps.release.outputs.tag }}
+    steps:
+      - name: Checkout mã nguồn (repo private, deploy key chỉ-đọc)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: khanhnv2901/bookup
+          ref: ${{ inputs.source_ref }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          ssh-strict: true
+          persist-credentials: false
+          path: source
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - name: Xác định tag và kiểm tra khớp phiên bản
+        id: release
+        working-directory: source
+        env:
+          SOURCE_REF: ${{ inputs.source_ref }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          node scripts/sync-version.mjs --check
+          version=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          if [[ "$SOURCE_REF" == v* ]]; then
+            TAG="$SOURCE_REF"
+            node scripts/sync-version.mjs --tag "$TAG"
+          else
+            TAG="v$version"
+          fi
+          pre=false; [[ "$TAG" == *-* ]] && pre=true
+          node scripts/changelog-notes.mjs "$TAG" > "$RUNNER_TEMP/release-notes.md"
+          existing=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
+            --jq ".[] | select(.tag_name==\"$TAG\" and .draft==true) | .id" | head -n1)
+          if [ -n "$existing" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$existing" \
+              -f name="BookUp $TAG" -F prerelease=$pre -F body=@"$RUNNER_TEMP/release-notes.md" >/dev/null
+            id=$existing
+          else
+            id=$(gh api -X POST "repos/$GITHUB_REPOSITORY/releases" \
+              -f tag_name="$TAG" -f target_commitish="$GITHUB_SHA" -f name="BookUp $TAG" \
+              -F draft=true -F prerelease=$pre -F body=@"$RUNNER_TEMP/release-notes.md" --jq .id)
+          fi
+          echo "release_id=$id" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64
+            os: windows-latest
+            args: ""
+            rust_targets: ""
+          - name: macos-universal
+            os: macos-latest
+            args: "--target universal-apple-darwin"
+            rust_targets: "aarch64-apple-darwin,x86_64-apple-darwin"
+          - name: linux-x64
+            os: ubuntu-22.04
+            args: ""
+            rust_targets: ""
+    runs-on: ${{ matrix.os }}
+    name: build (${{ matrix.name }})
+    steps:
+      - name: Checkout mã nguồn (repo private, deploy key chỉ-đọc)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: khanhnv2901/bookup
+          ref: ${{ inputs.source_ref }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          ssh-strict: true
+          persist-credentials: false
+          path: source
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.rust_targets }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: "source -> target"
+          key: release-${{ matrix.name }}
+
+      - name: Phụ thuộc Linux (WebKitGTK)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev \
+            libayatana-appindicator3-dev patchelf xdg-utils
+
+      # pdfium: tải thư viện động vào src-tauri/resources/pdfium/ để đóng gói qua bundle.resources.
+      - name: Tải pdfium
+        shell: bash
+        working-directory: source
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ] && [ -f scripts/fetch-pdfium.ps1 ]; then
+            pwsh -File scripts/fetch-pdfium.ps1
+          elif [ -f scripts/fetch-pdfium.sh ]; then
+            bash scripts/fetch-pdfium.sh
+          else
+            echo "::notice::Không có scripts/fetch-pdfium.* — bỏ qua."
+          fi
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+
+      # ---- Ký số: mỗi khối chỉ chạy khi có secret (v1 chưa ký). Giá trị secret không bao giờ được in ra. ----
+      - name: Nạp secret ký macOS (nếu có)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -n "$APPLE_CERTIFICATE" ] && [ -n "$APPLE_SIGNING_IDENTITY" ]; then
+            echo "Ký + notarize macOS: BẬT"
+            for v in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+              echo "$v<<__EOF__" >> "$GITHUB_ENV"; echo "${!v}" >> "$GITHUB_ENV"; echo "__EOF__" >> "$GITHUB_ENV"
+            done
+          else
+            echo "::notice::Không có secret Apple — macOS không ký (người dùng mở bằng chuột phải › Open)."
+          fi
+
+      - name: Ký Windows bằng Azure Trusted Signing (nếu có secret)
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          TS_ENDPOINT: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
+          TS_ACCOUNT: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT }}
+          TS_PROFILE: ${{ secrets.AZURE_TRUSTED_SIGNING_PROFILE }}
+        run: |
+          if [ -n "$AZURE_CLIENT_ID" ] && [ -n "$TS_ACCOUNT" ]; then
+            echo "Ký Windows: BẬT"
+            cargo install trusted-signing-cli --locked
+            for v in AZURE_CLIENT_ID AZURE_CLIENT_SECRET AZURE_TENANT_ID; do
+              echo "$v<<__EOF__" >> "$GITHUB_ENV"; echo "${!v}" >> "$GITHUB_ENV"; echo "__EOF__" >> "$GITHUB_ENV"
+            done
+            cat > source/src-tauri/tauri.sign.conf.json <<JSON
+          {"bundle":{"windows":{"signCommand":"trusted-signing-cli -e $TS_ENDPOINT -a $TS_ACCOUNT -c $TS_PROFILE -d BookUp %1"}}}
+          JSON
+            echo "SIGN_ARGS=--config $GITHUB_WORKSPACE/source/src-tauri/tauri.sign.conf.json" >> "$GITHUB_ENV"
+          else
+            echo "::notice::Không có secret Azure — Windows không ký (SmartScreen sẽ cảnh báo lần mở đầu)."
+          fi
+
+      # Không có khóa updater: vẫn build trình cài nhưng không tạo gói cập nhật/latest.json.
+      - name: Kiểm tra khóa ký cập nhật
+        shell: bash
+        env:
+          KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [ -n "$KEY" ]; then
+            echo "HAS_UPDATER_KEY=true" >> "$GITHUB_ENV"
+          else
+            echo "::warning::Thiếu secret TAURI_SIGNING_PRIVATE_KEY — build không có gói cập nhật tự động và latest.json."
+            echo "HAS_UPDATER_KEY=false" >> "$GITHUB_ENV"
+            echo '{"bundle":{"createUpdaterArtifacts":false}}' > "$GITHUB_WORKSPACE/source/src-tauri/tauri.noupdater.conf.json"
+            echo "UPDATER_ARGS=--config $GITHUB_WORKSPACE/source/src-tauri/tauri.noupdater.conf.json" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build và tải lên Release nháp
+        uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Khóa ký gói cập nhật (khác chứng chỉ ký số của hệ điều hành); cần vì createUpdaterArtifacts = true.
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        with:
+          projectPath: source/src-tauri
+          releaseId: ${{ needs.prepare.outputs.release_id }}
+          includeUpdaterJson: ${{ env.HAS_UPDATER_KEY == 'true' }}
+          updaterJsonPreferNsis: true
+          args: ${{ matrix.args }} ${{ env.SIGN_ARGS }} ${{ env.UPDATER_ARGS }}

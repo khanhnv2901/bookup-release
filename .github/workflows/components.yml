@@ -1,0 +1,251 @@
+name: components
+
+# Dựng gói thành phần (giọng đọc VieNeu/Kokoro, OCR ocrs, Tesseract, tessdata) từ mã nguồn private,
+# sinh + ký components.json rồi đưa lên Release `release_tag` của repo này (URL manifest mặc định dùng tag "components").
+# Chỉ chạy thủ công:
+#   gh workflow run components.yml -R khanhnv2901/bookup-release -f source_ref=main
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Tag hoặc nhánh của repo nguồn khanhnv2901/bookup
+        default: main
+        type: string
+      release_tag:
+        description: Tag Release chứa gói (URL manifest mặc định dùng tag "components")
+        default: components
+        type: string
+      draft:
+        description: Tạo Release dạng nháp (chỉ khi Release chưa tồn tại)
+        type: boolean
+        default: false
+      real_smoke:
+        description: Thử tổng hợp giọng thật (tải mô hình Nano ~280 MB mỗi nền tảng)
+        type: boolean
+        default: true
+      voice_version:
+        description: Phiên bản gói giọng trong manifest
+        default: "3.8.5-1"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  voice:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: windows-x86_64, os: windows-latest }
+          - { platform: macos-aarch64, os: macos-latest }
+          - { platform: macos-x86_64, os: macos-15-intel }
+          - { platform: linux-x86_64, os: ubuntu-22.04 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout mã nguồn (repo private, deploy key chỉ-đọc)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: khanhnv2901/bookup
+          ref: ${{ inputs.source_ref }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          ssh-strict: true
+          persist-credentials: false
+          path: source
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install zstandard
+      - name: Dựng gói
+        shell: bash
+        working-directory: source
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REAL_SMOKE: ${{ inputs.real_smoke }}
+        run: |
+          flags=""
+          if [ "$REAL_SMOKE" = "true" ]; then flags="--real-smoke"; fi
+          python .github/scripts/build_pack.py voice --platform "${{ matrix.platform }}" --out dist $flags
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pack-voice-${{ matrix.platform }}
+          path: |
+            source/dist/voice-vieneu-*.tar.zst
+            source/dist/voice-vieneu-*.json
+          if-no-files-found: error
+  ocr:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout mã nguồn (repo private, deploy key chỉ-đọc)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: khanhnv2901/bookup
+          ref: ${{ inputs.source_ref }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          ssh-strict: true
+          persist-credentials: false
+          path: source
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install zstandard rten-convert
+      - name: Dựng gói
+        shell: bash
+        working-directory: source
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python .github/scripts/build_pack.py ocr --out dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pack-ocr
+          path: |
+            source/dist/ocr-latin.tar.zst
+            source/dist/ocr-latin.json
+          if-no-files-found: error
+  tesseract:
+    # Windows bung bộ cài UB-Mannheim (ghim sha256), Linux đóng gói .so kèm patchelf. macOS dùng Vision của hệ điều hành.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: windows-x86_64, os: windows-latest }
+          - { platform: linux-x86_64, os: ubuntu-22.04 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout mã nguồn (repo private, deploy key chỉ-đọc)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: khanhnv2901/bookup
+          ref: ${{ inputs.source_ref }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          ssh-strict: true
+          persist-credentials: false
+          path: source
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install zstandard
+      - name: Dựng gói
+        shell: bash
+        working-directory: source
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python .github/scripts/build_pack.py tesseract --platform "${{ matrix.platform }}" --out dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pack-tesseract-${{ matrix.platform }}
+          path: |
+            source/dist/ocr-tesseract-*.tar.zst
+            source/dist/ocr-tesseract-*.json
+          if-no-files-found: error
+  tessdata:
+    # Dữ liệu ngôn ngữ Tesseract (tessdata_fast, ghim commit + sha256 từng file).
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout mã nguồn (repo private, deploy key chỉ-đọc)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: khanhnv2901/bookup
+          ref: ${{ inputs.source_ref }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          ssh-strict: true
+          persist-credentials: false
+          path: source
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install zstandard
+      - name: Dựng gói
+        shell: bash
+        working-directory: source
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python .github/scripts/build_pack.py tessdata --out dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pack-tessdata
+          path: |
+            source/dist/tessdata-*.tar.zst
+            source/dist/tessdata-*.json
+          if-no-files-found: error
+  kokoro:
+    # Mô hình Kokoro: tải từ release kokoro-onnx, kiểm sha256 ghim sẵn, mirror lên Release của BookUp.
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout mã nguồn (repo private, deploy key chỉ-đọc)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: khanhnv2901/bookup
+          ref: ${{ inputs.source_ref }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          ssh-strict: true
+          persist-credentials: false
+          path: source
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install zstandard
+      - name: Dựng gói
+        shell: bash
+        working-directory: source
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python .github/scripts/build_pack.py kokoro --out dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pack-kokoro
+          path: |
+            source/dist/voice-en-kokoro.tar.zst
+            source/dist/voice-en-kokoro.json
+          if-no-files-found: error
+  publish:
+    needs: [voice, ocr, tesseract, tessdata, kokoro]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ inputs.release_tag }}
+      DRAFT: ${{ inputs.draft }}
+      VOICE_VERSION: ${{ inputs.voice_version }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+    steps:
+      - name: Checkout mã nguồn (repo private, deploy key chỉ-đọc)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: khanhnv2901/bookup
+          ref: ${{ inputs.source_ref }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          ssh-strict: true
+          persist-credentials: false
+          path: source
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: pack-*
+          path: dist
+          merge-multiple: true
+      - name: Sinh components.json
+        run: |
+          python3 source/.github/scripts/make_manifest.py --dir dist --repo "$GITHUB_REPOSITORY" --tag "$TAG"             --voice-version "$VOICE_VERSION" --out dist/components.json
+          cat dist/components.json
+      - name: Ký components.json (khóa updater của Tauri, định dạng minisign)
+        run: |
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::warning::Chưa có secret TAURI_SIGNING_PRIVATE_KEY — manifest KHÔNG được ký, app sẽ từ chối nó."
+            exit 0
+          fi
+          npx --yes @tauri-apps/cli@2 signer sign dist/components.json
+          test -s dist/components.json.sig
+      - name: Tạo / cập nhật Release
+        run: |
+          files="$(ls dist/*.tar.zst) dist/components.json"
+          if [ -f dist/components.json.sig ]; then files="$files dist/components.json.sig"; fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" $files --clobber
+          else
+            draft=""
+            if [ "$DRAFT" = "true" ]; then draft="--draft"; fi
+            gh release create "$TAG" $files $draft --title "Thành phần tải thêm ($TAG)"               --notes "Gói giọng đọc VieNeu/Kokoro, gói OCR và components.json do CI dựng. Không dùng trực tiếp: app tự tải."
+          fi
