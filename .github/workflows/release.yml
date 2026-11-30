@@ -195,6 +195,16 @@ jobs:
             echo "UPDATER_ARGS=--config $GITHUB_WORKSPACE/source/src-tauri/tauri.noupdater.conf.json" >> "$GITHUB_ENV"
           fi
 
+      - name: Ghi chú phát hành cho latest.json (hộp thoại "Có bản mới" trong app)
+        id: notes
+        shell: bash
+        working-directory: source
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          { echo 'body<<BOOKUP_NOTES_EOF'; node scripts/changelog-notes.mjs "$TAG"; echo 'BOOKUP_NOTES_EOF'; } >> "$GITHUB_OUTPUT"
+
       - name: Build và tải lên Release nháp
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         env:
@@ -206,6 +216,7 @@ jobs:
         with:
           projectPath: source/src-tauri
           releaseId: ${{ needs.prepare.outputs.release_id }}
+          releaseBody: ${{ steps.notes.outputs.body }}
           includeUpdaterJson: ${{ env.HAS_UPDATER_KEY == 'true' }}
           updaterJsonPreferNsis: true
           args: ${{ matrix.args }} ${{ env.SIGN_ARGS }} ${{ env.UPDATER_ARGS }}
